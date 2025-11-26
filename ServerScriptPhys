@@ -1,0 +1,538 @@
+--[[
+	Physics-Based Damage System with Integrated Ragdolling
+	
+	Original damage script by TheRings0fSaturn
+	Ragdoll system based on "Perfect R6 Ragdoll" by CompletedLoop
+	Combined and refactored for improved reliability
+	
+	Features:
+	- Object impact damage (projectiles, thrown objects)
+	- Fall damage with state-based detection
+	- Ragdoll impact damage (secondary impacts while ragdolled)
+	- Dynamic ragdoll duration based on damage severity
+	- Death ragdolling
+	- High velocity ragdolling with scream effects
+	- Thread cancellation to prevent race conditions
+	- Centralized ragdoll state management
+]]
+
+-- ========================================
+-- SERVICES
+-- ========================================
+local PlayerService = game:GetService("Players")
+local ServerScriptService = game:GetService("ServerScriptService")
+local Debris = game:GetService("Debris")
+local Physics = game:GetService("PhysicsService")
+
+-- ========================================
+-- MODULES
+-- ========================================
+local RagdollModule = require(ServerScriptService.Ragdoll)
+
+-- ========================================
+-- REMOTES
+-- ========================================
+local FolderRemotes = game.ReplicatedStorage.Remotes
+local HighlightL = FolderRemotes.HighlightLocal
+local HitMarker = FolderRemotes.HitMarker
+
+-- ========================================
+-- SOUNDS
+-- ========================================
+local FolderSounds = script.ImpactSounds:GetChildren()
+
+-- ========================================
+-- CONFIGURATION: DAMAGE CALCULATION
+-- ========================================
+local DamageMultiplier = 0.225
+local FallDamageMultiplier = 0.1
+
+-- ========================================
+-- CONFIGURATION: RAGDOLL BEHAVIOR
+-- ========================================
+local RagdollDamageThreshold = 24
+local RagdollForceMultiplier = 1.5
+local RagdollUpwardForce = 15
+local RagdollPain = 1
+
+-- ========================================
+-- CONFIGURATION: THRESHOLDS
+-- ========================================
+local FallVelocityThreshold = 150
+local RagdollImpactVelocityThreshold = 20
+local MinimumDamageToApply = 5
+
+-- ========================================
+-- CONFIGURATION: RAGDOLL DURATION
+-- ========================================
+local MinRagdollDuration = 1
+local MaxRagdollDuration = 5
+local MaxDamageForScaling = 99
+local MaxUnragdollWaitTime = 7
+
+-- ========================================
+-- RAGDOLL STATE MANAGER
+-- ========================================
+local RagdollStates = {}
+
+local function GetRagdollState(character)
+	local key = tostring(character)
+	if not RagdollStates[key] then
+		RagdollStates[key] = {
+			isRagdolled = false,
+			currentThread = nil,
+			isDead = false
+		}
+	end
+	return RagdollStates[key]
+end
+
+local function CleanupRagdollState(character)
+	local key = tostring(character)
+	if RagdollStates[key] then
+		if RagdollStates[key].currentThread then
+			task.cancel(RagdollStates[key].currentThread)
+		end
+		RagdollStates[key] = nil
+	end
+end
+
+local function SetRagdoll(character, enabled, duration)
+	local state = GetRagdollState(character)
+	local humanoid = character:FindFirstChild("Humanoid")
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+
+	if not humanoid or not hrp then return end
+
+	-- Cancel any existing unragdoll thread
+	if state.currentThread then
+		task.cancel(state.currentThread)
+		state.currentThread = nil
+	end
+
+	-- If character is dead, keep ragdolled
+	if state.isDead then
+		if not state.isRagdolled then
+			RagdollModule.Fire(character, true)
+			state.isRagdolled = true
+		end
+		return
+	end
+
+	if enabled then
+		-- Enable ragdoll
+		if not state.isRagdolled then
+			RagdollModule.Fire(character, true)
+			state.isRagdolled = true
+			
+			character.HumanoidRootPart:ApplyAngularImpulse(Vector3.one * math.random(-15, 15) * 100)
+		end
+
+		-- Schedule unragdoll if duration is provided
+		if duration then
+			state.currentThread = task.delay(duration, function()
+				if not character.Parent or not humanoid or humanoid.Health <= 0 then
+					state.currentThread = nil
+					return
+				end
+
+				local startTime = os.clock()
+				local success = false
+
+				-- Wait for character to settle
+				while os.clock() - startTime < MaxUnragdollWaitTime do
+					if not character.Parent or not humanoid or humanoid.Health <= 0 then
+						state.currentThread = nil
+						return
+					end
+
+					if hrp.AssemblyLinearVelocity.Magnitude < 5 then
+						success = true
+						break
+					end
+
+					task.wait(0.1)
+				end
+
+				if character.Parent and humanoid and humanoid.Health > 0 and state.isRagdolled then
+					RagdollModule.Fire(character, false)
+					state.isRagdolled = false
+				end
+
+				state.currentThread = nil
+			end)
+		end
+	else
+		-- Disable ragdoll immediately
+		if state.isRagdolled and humanoid.Health > 0 then
+			RagdollModule.Fire(character, false)
+			state.isRagdolled = false
+		end
+	end
+end
+
+-- ========================================
+-- HELPER FUNCTIONS
+-- ========================================
+
+local function GetRandomImpactSound()
+	return FolderSounds[math.random(1, #FolderSounds)]
+end
+
+local function CalculateRagdollDuration(damage)
+	local ratio = (damage - RagdollDamageThreshold) / (MaxDamageForScaling - RagdollDamageThreshold)
+	ratio = math.clamp(ratio, 0, 1)
+	return MinRagdollDuration + ratio * (MaxRagdollDuration - MinRagdollDuration)
+end
+
+local function GetSurfaceNormal(fromPosition, toPosition, object)
+	local direction = toPosition - fromPosition
+	local raycastParams = RaycastParams.new()
+	raycastParams.FilterType = Enum.RaycastFilterType.Whitelist
+	raycastParams.FilterDescendantsInstances = {object}
+
+	local raycastResult = workspace:Raycast(fromPosition, direction, raycastParams)
+
+	if raycastResult then
+		return raycastResult.Normal
+	else
+		return (fromPosition - toPosition).Unit
+	end
+end
+
+local function HighlightDamagedPart(part)
+	local player = PlayerService:GetPlayerFromCharacter(part.Parent)
+	if player then
+		HighlightL:FireClient(player, part)
+	end
+end
+
+-- ========================================
+-- DAMAGE APPLICATION FUNCTION
+-- ========================================
+local function ApplyDamage(damage, pushVelocity, targetCharacter)
+	local Player = game.Players:GetPlayerFromCharacter(targetCharacter)
+
+	if Player and Player.Team == game.Teams.Red then
+		return
+	end
+
+	local humanoid = targetCharacter:WaitForChild("Humanoid")
+	local hrp = targetCharacter:WaitForChild("HumanoidRootPart")
+
+	if damage == -1 then 
+		damage = 0 
+	end
+
+	local sound = GetRandomImpactSound():Clone()
+	sound.Parent = targetCharacter.Head
+	sound:Play()
+	Debris:AddItem(sound, 2)
+
+	if (pushVelocity.Magnitude >= 20 or damage > 10) and not targetCharacter:GetAttribute("IsRagdolling") then
+		local duration = CalculateRagdollDuration(damage)
+
+		hrp.AssemblyAngularVelocity = Vector3.new(
+			math.random(-25, 25),
+			math.random(-25, 25),
+			math.random(-25, 25)
+		)
+		hrp.AssemblyLinearVelocity = pushVelocity
+
+		SetRagdoll(targetCharacter, true, duration)
+	end
+
+	humanoid:TakeDamage(damage)
+	return true
+end
+
+-- ========================================
+-- PLAYER CONNECTION
+-- ========================================
+PlayerService.PlayerAdded:Connect(function(player)
+	player.CharacterAdded:Connect(function(character)
+		local humanoid = character:WaitForChild("Humanoid")
+		local hrp = character:WaitForChild("HumanoidRootPart")
+
+		-- Initialize ragdoll state
+		local state = GetRagdollState(character)
+
+		-- Damage cooldown with thread cancellation
+		local canDamage = true
+		local currentDamageThread = nil
+
+		-- Function to set canDamage with thread cancellation
+		local function SetCanDamage(value, delay)
+			-- Cancel previous thread
+			if currentDamageThread then
+				task.cancel(currentDamageThread)
+				currentDamageThread = nil
+			end
+
+			canDamage = value
+
+			-- If there's a delay, schedule the next change
+			if delay then
+				currentDamageThread = task.delay(delay, function()
+					canDamage = not value
+					currentDamageThread = nil
+				end)
+			end
+		end
+
+		RagdollModule.setupCharacter(character)
+
+		-- ========================================
+		-- SYSTEM 1: OBJECT IMPACT DAMAGE
+		-- ========================================
+		local LastObject = nil
+		local currentObjectThread = nil
+
+		for _, limb in pairs(character:GetChildren()) do
+			if limb:IsA("BasePart") then
+				limb.Touched:Connect(function(object)
+					local isValidObject = not object:IsDescendantOf(character)
+						and not object.Anchored
+						and not object:HasTag("NonProjectile")
+						and not object:IsAncestorOf(workspace.Blocks)
+						and object.CanCollide
+						and object.Name ~= "ColliderPart"
+						and object.Transparency < 1
+						and object.AssemblyLinearVelocity.Magnitude > 30
+						and object ~= LastObject
+
+					local canApplyDamage = canDamage 
+						and humanoid.Health > 0
+						and Physics:CollisionGroupsAreCollidable(object.CollisionGroup, "plrs")
+
+					if not (isValidObject and canApplyDamage) then 
+						return 
+					end
+
+					LastObject = object
+
+					local objectVelocity = object.AssemblyLinearVelocity - hrp.AssemblyLinearVelocity
+					local objectMass = object.AssemblyMass
+					local headMultiplier = (limb.Name == "Head") and 1.3 or 1
+					local damage = (objectVelocity.Magnitude + objectMass) * DamageMultiplier * headMultiplier * 0.1
+
+					local pushDirection = (object.Position - hrp.Position).Unit * objectVelocity
+
+					if ApplyDamage(damage, pushDirection, character) then
+						SetCanDamage(false, 0.1)
+
+						HighlightDamagedPart(limb)
+						if game.Teams.Red:GetPlayers()[1] then
+							HitMarker:FireClient(game.Teams.Red:GetPlayers()[1], limb.Position, damage - humanoid.Health)--,
+						end
+
+						warn(string.format(
+							"DAMAGE: %d | REASON: Object Impact | LIMB: %s | HIT: %s",
+							math.round(damage), limb.Name, object.Name
+							))
+
+						-- Cancel previous LastObject reset thread
+						if currentObjectThread then
+							task.cancel(currentObjectThread)
+						end
+
+						currentObjectThread = task.delay(0.4, function()
+							LastObject = nil
+							currentObjectThread = nil
+						end)
+					end
+				end)
+			end
+		end
+
+		-- ========================================
+		-- SYSTEM 2: FALL DAMAGE
+		-- ========================================
+		humanoid.StateChanged:Connect(function(oldState, newState)
+			local isLanding = oldState == Enum.HumanoidStateType.Landed
+				or newState == Enum.HumanoidStateType.Landed
+				or (oldState == Enum.HumanoidStateType.Freefall and newState == Enum.HumanoidStateType.Running)
+				or (oldState == Enum.HumanoidStateType.FallingDown and newState == Enum.HumanoidStateType.Running)
+				or newState == Enum.HumanoidStateType.Climbing
+
+			if not isLanding then 
+				return 
+			end
+
+			local damage = math.abs(hrp.AssemblyLinearVelocity.Y) * FallDamageMultiplier
+			local isFallDamageValid = hrp.AssemblyLinearVelocity.Y < -FallVelocityThreshold
+				and canDamage
+				and humanoid.Health > 0
+				and damage > 10
+
+			if isFallDamageValid then
+				SetCanDamage(false, 0.2)
+
+				local leftFoot = character:FindFirstChild("LeftFoot") or character:FindFirstChild("Left Leg")
+				local rightFoot = character:FindFirstChild("RightFoot") or character:FindFirstChild("Right Leg")
+				if leftFoot then HighlightDamagedPart(leftFoot) end
+				if rightFoot then HighlightDamagedPart(rightFoot) end
+
+				local randomForce = Vector3.new(
+					math.random(-5, 5),
+					RagdollUpwardForce,
+					math.random(-5, 5)
+				) * 5
+
+				local duration = CalculateRagdollDuration(
+					if damage > 20 then damage else 20
+				)
+
+				if damage > 20 then
+					warn(string.format("DAMAGE: %d | REASON: Fall Impact | LIMB: Feet", math.round(damage)))
+					ApplyDamage(damage, randomForce * 2, character)
+				else
+					warn("RAGDOLL ONLY | REASON: Fall Impact | LIMB: Feet")
+					hrp.AssemblyLinearVelocity = randomForce * 3
+					SetRagdoll(character, true, duration)
+
+					local sound = GetRandomImpactSound():Clone()
+					sound.Parent = character.Head
+					sound:Play()
+					Debris:AddItem(sound, 2)
+				end
+			end
+		end)
+
+		-- ========================================
+		-- SYSTEM 3: RAGDOLL IMPACT DAMAGE
+		-- ========================================
+		for _, limb in pairs(character:GetChildren()) do
+			if limb:IsA("BasePart") and limb.Name ~= "HumanoidRootPart" and limb.Name ~= "ColliderPart" then
+				limb.Touched:Connect(function(object)
+					local isRagdollValid = character:WaitForChild("IsRagdoll").Value
+						and not object:IsDescendantOf(character)
+						and canDamage
+						and humanoid.Health > 0
+						and Physics:CollisionGroupsAreCollidable(object.CollisionGroup, "plrs")
+						and not object:IsA("Terrain")
+						and object.CanCollide
+						and object.Name ~= "ColliderPart"
+
+					if not isRagdollValid then 
+						return 
+					end
+
+					local impactVelocity = hrp.AssemblyLinearVelocity - (object.AssemblyLinearVelocity * .3)
+
+					if impactVelocity.Magnitude > RagdollImpactVelocityThreshold then
+						local headMultiplier = (limb.Name == "Head") and 2 or 1
+						local damage = 0.1 * (impactVelocity.Magnitude + hrp:GetMass()) * headMultiplier * RagdollPain
+
+						if damage < 10 then
+							return
+						end
+
+						SetCanDamage(false, 0.35)
+
+						warn(string.format(
+							"DAMAGE: %d | REASON: Ragdoll Impact | LIMB: %s | HIT: %s",
+							math.round(damage), limb.Name, object.Name
+							))
+
+						HighlightDamagedPart(limb)
+
+						local reflectedVelocity = impactVelocity
+						if impactVelocity.Magnitude > 20 then
+							local collisionNormal = GetSurfaceNormal(limb.Position, object.Position, object)
+							local dotProduct = impactVelocity:Dot(collisionNormal)
+							reflectedVelocity = impactVelocity - 2 * (dotProduct * collisionNormal)
+						end
+
+						ApplyDamage(damage, reflectedVelocity * hrp.AssemblyMass * 0.3, character)
+						RagdollPain = 1
+					end
+				end)
+			end
+		end
+
+		-- ========================================
+		-- SYSTEM 4: DEATH RAGDOLL
+		-- ========================================
+		humanoid.Died:Connect(function()
+			state.isDead = true
+			SetRagdoll(character, true, nil)
+			humanoid.AutoRotate = false
+
+			-- Cleanup after a delay
+			task.delay(30, function()
+				CleanupRagdollState(character)
+			end)
+		end)
+
+		-- ========================================
+		-- SYSTEM 5: HIGH VELOCITY RAGDOLL
+		-- ========================================
+		-- ========================================
+		-- SYSTEM 5: HIGH VELOCITY RAGDOLL (FIXED)
+		-- ========================================
+		task.spawn(function()
+			local hasScreamed = false
+
+			while task.wait(0.01) do
+				if not character.Parent or humanoid.Health <= 0 then break end
+
+				if math.abs(hrp.AssemblyLinearVelocity.Y) > 250 then
+					if not state.isRagdolled then
+						-- Play scream effect once
+						if not hasScreamed and not character.Head:FindFirstChild("Scream") then
+							hasScreamed = true
+							RagdollPain = 1.5
+
+							local sound = script.Scream:Clone()
+							sound.Parent = character.Head
+							sound:Play()
+							Debris:AddItem(sound, 0.85)
+						end
+
+						-- Calculate duration and enable ragdoll with proper unragdoll scheduling
+						local unragdollDelay = math.max(3, hrp.AssemblyLinearVelocity.Magnitude / 100)
+						SetRagdoll(character, true, unragdollDelay)
+					end
+				else
+					-- Reset scream flag when velocity is normal
+					if hasScreamed and hrp.AssemblyLinearVelocity.Magnitude < 100 then
+						hasScreamed = false
+						RagdollPain = 1
+					end
+				end
+			end
+		end)
+		-- Cleanup on character removal
+		character.AncestryChanged:Connect(function()
+			if not character.Parent then
+				CleanupRagdollState(character)
+			end
+		end)
+	end)
+end)
+
+-- ========================================
+-- EXPLOSION DAMAGE HANDLER
+-- ========================================
+game.ReplicatedStorage.Bindables.ExplosionHit.Event:Connect(function(character, limb, damage)
+	local humanoid = character:FindFirstChild("Humanoid")
+	if not humanoid then return end
+
+	SetRagdoll(character, true, 3)
+
+	if not character.Head:FindFirstChild("Scream") then
+		local sound = script.Scream:Clone()
+		sound.Parent = character.Head
+		sound:Play()
+		Debris:AddItem(sound, 0.85)
+
+		local player = PlayerService:GetPlayerFromCharacter(character)
+		if player then
+			HitMarker:FireClient(game.Teams.Red:GetPlayers()[1], limb.Position, damage - humanoid.Health)
+		end
+
+		HighlightDamagedPart(limb)
+		ApplyDamage(damage, Vector3.zero, character)
+	end
+end)
